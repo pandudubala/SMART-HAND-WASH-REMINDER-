@@ -1,0 +1,192 @@
+/*
+  Smart Hand Wash Reminder - ESP32 (3-LED version)
+  -------------------------------------------------
+  Initial state : Buzzer, all 3 LEDs and Relay are OFF.
+
+  PIR sensor triggered -> Buzzer + RED LED blink together for 10 seconds, then stop.
+  PIR output HIGH      -> YELLOW LED stays on while the PIR sees motion.
+  IR sensor triggered  -> Relay (motor) ON + GREEN LED ON for 5 seconds, then OFF.
+
+  Wiring (change pins below if needed):
+    PIR  OUT      -> GPIO 27   (VCC -> 5V, GND -> GND)
+    IR   OUT      -> GPIO 26   (VCC -> 3.3V/5V, GND -> GND)
+    Buzzer module -> I/O GPIO 25, VCC -> 5V, GND -> GND
+    LED module    -> RED    signal GPIO 33
+                     YELLOW signal GPIO 13
+                     GREEN  signal GPIO 4
+                     GND    -> GND (common ground)
+    Relay IN      -> GPIO 32   (VCC -> 5V, GND -> GND)
+*/
+
+// ---------- Pin definitions ----------
+const int PIR_PIN    = 27;
+const int IR_PIN     = 26;
+const int BUZZER_PIN = 25;
+const int RELAY_PIN  = 32;
+const int LED_RED    = 33;   // alert (blinks with buzzer)
+const int LED_YELLOW = 13;   // PIR motion indicator
+const int LED_GREEN  = 4;    // relay / hand detected indicator
+
+// ---------- Logic level settings ----------
+// IR obstacle modules usually output LOW when an object is detected.
+// Change to HIGH if your module outputs HIGH on detection.
+const int IR_ACTIVE_LEVEL = LOW;
+
+// Relay module (low-trigger): LOW = relay ON, HIGH = relay OFF.
+const int RELAY_ON_LEVEL  = HIGH;
+const int RELAY_OFF_LEVEL = LOW;
+
+// Buzzer module (low-trigger): LOW = sounds, HIGH = silent.
+// If it sounds while idle and stays quiet during the alert, change this to HIGH.
+const int BUZZER_ON_LEVEL  = HIGH;
+const int BUZZER_OFF_LEVEL = (BUZZER_ON_LEVEL == HIGH) ? LOW : HIGH;
+
+// 3-LED module with common GND: HIGH = LED on.
+// If your module lights when the signal is LOW, change this to LOW.
+const int LED_ON_LEVEL  = HIGH;
+const int LED_OFF_LEVEL = (LED_ON_LEVEL == HIGH) ? LOW : HIGH;
+
+// ---------- Timing ----------
+const unsigned long ALERT_DURATION_MS = 10000;  // blink for 10 seconds
+const unsigned long BLINK_ON_MS       = 300;
+const unsigned long BLINK_OFF_MS      = 300;
+const unsigned long PRINT_INTERVAL_MS = 500;
+const unsigned long PIR_WARMUP_MS     = 20000;
+const unsigned long MOTOR_ON_MS       = 5000;   // motor runs 5 seconds after IR trigger
+
+// ---------- State ----------
+bool alertActive = false;
+unsigned long alertStart = 0;
+unsigned long lastBlinkToggle = 0;
+bool blinkState = false;
+unsigned long lastPrint = 0;
+int lastPir = LOW;
+int lastIr  = -1;
+bool motorActive = false;
+unsigned long motorStart = 0;
+bool lastHand = false;
+
+// ---------- Output helpers ----------
+void setLed(int pin, bool on) {
+  digitalWrite(pin, on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+}
+
+void setAlertOutputs(bool on) {          // buzzer + red LED
+  digitalWrite(BUZZER_PIN, on ? BUZZER_ON_LEVEL : BUZZER_OFF_LEVEL);
+  setLed(LED_RED, on);
+  blinkState = on;
+}
+
+void setRelay(bool on) {
+  digitalWrite(RELAY_PIN, on ? RELAY_ON_LEVEL : RELAY_OFF_LEVEL);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Put every output in its OFF state before making the pins outputs
+  digitalWrite(BUZZER_PIN, BUZZER_OFF_LEVEL);
+  digitalWrite(LED_RED,    LED_OFF_LEVEL);
+  digitalWrite(LED_YELLOW, LED_OFF_LEVEL);
+  digitalWrite(LED_GREEN,  LED_OFF_LEVEL);
+  digitalWrite(RELAY_PIN,  RELAY_OFF_LEVEL);
+
+  pinMode(PIR_PIN, INPUT_PULLDOWN);
+  pinMode(IR_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_YELLOW, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  Serial.println("=====================================");
+  Serial.println(" Smart Hand Wash Reminder - ESP32");
+  Serial.println("=====================================");
+  Serial.println("Initial state: Buzzer OFF, LEDs OFF, Relay OFF");
+  Serial.println("Warming up PIR sensor (about 20 seconds)...");
+  delay(PIR_WARMUP_MS);
+  lastPir = digitalRead(PIR_PIN);   // ignore anything seen during warm-up
+  Serial.println("System ready.\n");
+}
+
+void loop() {
+  unsigned long now = millis();
+  int pirValue = digitalRead(PIR_PIN);
+  int irValue  = digitalRead(IR_PIN);
+  bool motionNow    = (pirValue == HIGH);
+  bool handDetected = (irValue == IR_ACTIVE_LEVEL);
+
+  // ---- PIR: a new trigger (LOW -> HIGH) starts a 10 s blink alert ----
+  if (pirValue == HIGH && lastPir == LOW && !alertActive) {
+    alertActive = true;
+    alertStart = now;
+    lastBlinkToggle = now;
+    setAlertOutputs(true);
+    Serial.println(">> PIR: Motion DETECTED -> Buzzer + RED LED blinking for 10 seconds");
+  }
+  if (pirValue != lastPir) {
+    if (pirValue == LOW) Serial.println(">> PIR: Motion cleared");
+    lastPir = pirValue;
+  }
+
+  // ---- Alert handling (non-blocking blink, stops after 10 s) ----
+  if (alertActive) {
+    if (now - alertStart >= ALERT_DURATION_MS) {
+      alertActive = false;
+      setAlertOutputs(false);
+      Serial.println(">> ALERT finished (10 s) -> Buzzer OFF, RED LED OFF");
+    } else {
+      unsigned long interval = blinkState ? BLINK_ON_MS : BLINK_OFF_MS;
+      if (now - lastBlinkToggle >= interval) {
+        lastBlinkToggle = now;
+        setAlertOutputs(!blinkState);
+      }
+    }
+  }
+
+  // ---- Yellow LED follows the PIR output ----
+  setLed(LED_YELLOW, motionNow);
+
+  // ---- IR: a new detection turns the motor (relay) + green LED on for 5 s ----
+  if (handDetected && !lastHand && !motorActive) {
+    motorActive = true;
+    motorStart = now;
+  }
+  lastHand = handDetected;
+
+  if (motorActive && now - motorStart >= MOTOR_ON_MS) {
+    motorActive = false;
+    Serial.println(">> MOTOR finished (5 s) -> Relay OFF, GREEN LED OFF");
+  }
+
+  setRelay(motorActive);
+  setLed(LED_GREEN, motorActive);
+
+  if (irValue != lastIr) {
+    lastIr = irValue;
+    Serial.println(handDetected
+      ? ">> IR: Hand DETECTED -> Relay ON, GREEN LED ON for 5 seconds"
+      : ">> IR: No hand");
+  }
+
+  // ---- Periodic status report ----
+  if (now - lastPrint >= PRINT_INTERVAL_MS) {
+    lastPrint = now;
+    bool alertOutOn = alertActive && blinkState;
+    Serial.print("PIR raw: ");   Serial.print(pirValue);
+    Serial.print(" | IR raw: "); Serial.print(irValue);
+    Serial.print(" || Alert: "); Serial.print(alertActive ? "ACTIVE" : "idle  ");
+    if (alertActive) {
+      Serial.print(" (");
+      Serial.print((ALERT_DURATION_MS - (now - alertStart)) / 1000);
+      Serial.print("s left)");
+    }
+    Serial.print(" | Buzzer: ");  Serial.print(alertOutOn ? "ON " : "OFF");
+    Serial.print(" | Red: ");     Serial.print(alertOutOn ? "ON " : "OFF");
+    Serial.print(" | Yellow: ");  Serial.print(motionNow ? "ON " : "OFF");
+    Serial.print(" | Green: ");   Serial.print(motorActive ? "ON " : "OFF");
+    Serial.print(" | Relay: ");   Serial.println(motorActive ? "ON" : "OFF");
+  }
+
+  delay(10);
+}
